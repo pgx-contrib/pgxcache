@@ -1,7 +1,10 @@
+// Package pgxcache provides a transparent query result caching layer for
+// [github.com/jackc/pgx/v5] connections, pools, and transactions.
 package pgxcache
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/jackc/pgx/v5"
@@ -9,9 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// Queryable is an interface that wraps the pgx.Executor interface.
+var (
+	errNilQuerier = errors.New("pgxcache: nil querier")
+	errBeforeNext = errors.New("pgxcache: no current row")
+)
+
+// Queryable is the pgx execution interface wrapped by [Querier].
 type Queryable interface {
-	// Begin starts a pseudo nested transaction.
+	// Begin starts a transaction or pseudo nested transaction.
 	Begin(ctx context.Context) (pgx.Tx, error)
 	// Exec executes a query that doesn't return rows.
 	Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error)
@@ -19,101 +27,134 @@ type Queryable interface {
 	Query(ctx context.Context, query string, args ...any) (pgx.Rows, error)
 	// QueryRow executes a query that is expected to return at most one row. QueryRow will always return a non-nil value.
 	QueryRow(ctx context.Context, query string, args ...any) pgx.Row
-	// SendBatch sends a batch of queries to the server. Use Batch.Send to create a batch. The returned Batch
+	// SendBatch sends a batch of queries to the server.
 	SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults
-	// CopyFrom copies data from reader to table.
+	// CopyFrom copies data from source to table.
 	CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, source pgx.CopyFromSource) (int64, error)
 }
 
-var _ Queryable = &Querier{}
+var _ Queryable = (*Querier)(nil)
 
-// Querier is a wrapper around pgx.Conn that caches prepared statements.
+// Querier wraps a [Queryable] (such as [*pgxpool.Pool], [*pgx.Conn], or
+// [pgx.Tx]) and caches query results using a [QueryCacher].
 type Querier struct {
-	// Options is the cache options.
-	Options *QueryOptions
-	// Querier is the query executor.
-	Querier Queryable
-	// Cacher is the cache store.
-	Cacher QueryCacher
+	querier Queryable
+	config  *config
 }
 
-// Begin implements Queryable.
+// New creates a new [Querier] wrapping q and configured with opts.
+func New(q Queryable, opts ...Option) *Querier {
+	return &Querier{
+		querier: q,
+		config:  newConfig(opts...),
+	}
+}
+
+func (x *Querier) cfg() *config {
+	if x != nil && x.config != nil {
+		return x.config
+	}
+	return defaultConfig
+}
+
+func (x *Querier) shouldCache(ctx context.Context, query string, args []any) bool {
+	cfg := x.cfg()
+	if len(cfg.filters) == 0 {
+		return true
+	}
+	ev := Event{SQL: query, Args: args}
+	for _, fn := range cfg.filters {
+		if !fn(ctx, ev) {
+			return false
+		}
+	}
+	return true
+}
+
+// Begin implements [Queryable].
 func (x *Querier) Begin(ctx context.Context) (pgx.Tx, error) {
-	tx, err := x.Querier.Begin(ctx)
+	if x == nil || x.querier == nil {
+		return nil, errNilQuerier
+	}
+
+	tx, err := x.querier.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	return &QuerierTx{
-		Tx:      tx,
-		Cacher:  x.Cacher,
-		Options: x.Options,
+		tx:     tx,
+		config: x.cfg(),
 	}, nil
 }
 
-// Close implements Queryable.
+// Close closes the underlying pool if it supports Close().
 func (x *Querier) Close() {
-	// Pool closes the connection.
+	if x == nil || x.querier == nil {
+		return
+	}
+
 	type Pool interface {
-		// Close closes the connection.
 		Close()
 	}
 
-	if pool, ok := x.Querier.(Pool); ok {
+	if pool, ok := x.querier.(Pool); ok {
 		pool.Close()
 	}
-
-	// Tx closes the connection.
-	type Tx interface {
-		// Conn returns the connection.
-		Conn() *pgx.Conn
-	}
-
-	if tx, ok := x.Querier.(Tx); ok {
-		tx.Conn().Close(context.Background())
-	}
 }
 
-// CopyFrom implements Queryable.
+// CopyFrom implements [Queryable].
 func (x *Querier) CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, source pgx.CopyFromSource) (int64, error) {
-	return x.Querier.CopyFrom(ctx, table, columns, source)
+	if x == nil || x.querier == nil {
+		return 0, errNilQuerier
+	}
+	return x.querier.CopyFrom(ctx, table, columns, source)
 }
 
-// Exec is a helper that makes it easy to execute a query that doesn't return rows.
+// Exec executes a query that doesn't return rows without consulting or populating the cache.
 func (x *Querier) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
-	// get the cached item
-	item, err := x.get(ctx, query, args)
-	switch {
-	case err != nil:
-		return pgconn.CommandTag{}, err
-	case item != nil:
-		return pgconn.NewCommandTag(item.CommandTag), nil
+	if x == nil || x.querier == nil {
+		return pgconn.CommandTag{}, errNilQuerier
 	}
-
-	return x.Querier.Exec(ctx, query, args...)
+	return x.querier.Exec(ctx, query, args...)
 }
 
-// Query is a helper that makes it easy to query for multiple rows.
+// Query executes a query that returns rows, serving from or recording into the
+// configured [QueryCacher] when eligible.
 func (x *Querier) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
-	// get the cached item
-	item, err := x.get(ctx, query, args)
-	switch {
-	case err != nil:
-		return nil, err
-	case item != nil:
-		return &Rows{item: item, index: -1, registry: pgtype.NewMap()}, nil
+	if x == nil || x.querier == nil {
+		return nil, errNilQuerier
 	}
 
-	// get the rows
-	rows, err := x.Querier.Query(ctx, query, args...)
+	cfg := x.cfg()
+
+	// parse the query options
+	options, err := x.options(query)
 	if err != nil {
 		return nil, err
 	}
 
-	// parse the query options
-	options := x.options(query)
+	cacheable := options != nil && cfg.cacher != nil && x.shouldCache(ctx, query, args)
+
+	// get the cached item
+	if cacheable {
+		item, err := x.get(ctx, query, args)
+		switch {
+		case err != nil:
+			return nil, err
+		case item != nil:
+			return &Rows{item: item, index: -1, registry: cfg.registry()}, nil
+		}
+	}
+
+	// get the rows
+	rows, err := x.querier.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+
 	// we should not cache the item
-	if options == nil {
+	if !cacheable {
 		return rows, nil
 	}
 
@@ -122,41 +163,54 @@ func (x *Querier) Query(ctx context.Context, query string, args ...any) (pgx.Row
 		item: &QueryItem{},
 		// cache the item after scanning
 		cache: func(item *QueryItem) error {
-			// prepare the query key
 			key := &QueryKey{
 				SQL:  query,
 				Args: args,
 			}
-
-			// set the cached item
-			return x.set(ctx, key, item, options)
+			err := x.set(ctx, key, item, options)
+			cfg.handleError(ctx, err)
+			return err
 		},
 	}
 
-	// done!
 	return recorder, nil
 }
 
-// QueryRow is a helper that makes it easy to query for a single row.
+// QueryRow executes a query expected to return at most one row, serving from or
+// recording into the configured [QueryCacher] when eligible.
 func (x *Querier) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
-	// get the cached item
-	item, err := x.get(ctx, query, args)
-	switch {
-	case err != nil:
-		return &RowError{err: err}
-	case item != nil:
-		return &Row{item: item, registry: pgtype.NewMap()}
+	if x == nil || x.querier == nil {
+		return &RowError{err: errNilQuerier}
 	}
 
+	cfg := x.cfg()
+
 	// parse the query options
-	options := x.options(query)
+	options, err := x.options(query)
+	if err != nil {
+		return &RowError{err: err}
+	}
+
+	cacheable := options != nil && cfg.cacher != nil && x.shouldCache(ctx, query, args)
+
+	// get the cached item
+	if cacheable {
+		item, err := x.get(ctx, query, args)
+		switch {
+		case err != nil:
+			return &RowError{err: err}
+		case item != nil:
+			return &Row{item: item, registry: cfg.registry()}
+		}
+	}
+
 	// we should not cache the item
-	if options == nil {
-		return x.Querier.QueryRow(ctx, query, args...)
+	if !cacheable {
+		return x.querier.QueryRow(ctx, query, args...)
 	}
 
 	// get the row
-	rows, err := x.Querier.Query(ctx, query, args...)
+	rows, err := x.querier.Query(ctx, query, args...)
 	if err != nil {
 		return &RowError{err: err}
 	}
@@ -167,53 +221,69 @@ func (x *Querier) QueryRow(ctx context.Context, query string, args ...any) pgx.R
 		result: &QueryItem{},
 		// cache the item after scanning
 		cache: func(item *QueryItem) error {
-			// prepare the query key
 			key := &QueryKey{
 				SQL:  query,
 				Args: args,
 			}
-			// set the cached item
-			return x.set(ctx, key, item, options)
+			err := x.set(ctx, key, item, options)
+			cfg.handleError(ctx, err)
+			return err
 		},
 	}
 }
 
-// SendBatch is a helper that makes it easy to send a batch of queries.
+// SendBatch sends a batch of queries, serving from cache only when every queued
+// query is eligible and present in cache.
 func (x *Querier) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
+	if x == nil || x.querier == nil {
+		return &BatchError{err: errNilQuerier}
+	}
+
+	cfg := x.cfg()
+	if batch == nil || len(batch.QueuedQueries) == 0 || cfg.cacher == nil {
+		return x.querier.SendBatch(ctx, batch)
+	}
+
 	refresh := func() pgx.BatchResults {
 		return &BatchRecorder{
-			batch: x.Querier.SendBatch(ctx, batch),
+			batch: x.querier.SendBatch(ctx, batch),
 			cache: func(index int, item *QueryItem) error {
-				// get the query
+				if index < 0 || index >= len(batch.QueuedQueries) {
+					return nil
+				}
 				query := batch.QueuedQueries[index]
-				// prepare the query key
+				if !x.shouldCache(ctx, query.SQL, query.Arguments) {
+					return nil
+				}
+				options, err := x.options(query.SQL)
+				if err != nil || options == nil {
+					return nil
+				}
 				key := &QueryKey{
 					SQL:  query.SQL,
 					Args: query.Arguments,
 				}
-				// parse the query options
-				options := x.options(query.SQL)
-				// we should not cache the item
-				if options == nil {
-					return nil
-				}
-				// set the cached item
-				return x.set(ctx, key, item, options)
+				err = x.set(ctx, key, item, options)
+				cfg.handleError(ctx, err)
+				return err
 			},
 		}
 	}
 
-	querier := &BatchQuerier{registry: pgtype.NewMap()}
-	// get the cached result
+	querier := &BatchQuerier{registry: cfg.registry()}
 	for _, query := range batch.QueuedQueries {
-		// get the cached item
+		if !x.shouldCache(ctx, query.SQL, query.Arguments) {
+			return refresh()
+		}
+		options, err := x.options(query.SQL)
+		if err != nil || options == nil {
+			return refresh()
+		}
 		item, err := x.get(ctx, query.SQL, query.Arguments)
 		switch {
 		case err != nil:
-			// we need to refresh the cache
 			return refresh()
 		case item != nil:
-			// append the row
 			querier.batch = append(querier.batch, item)
 		default:
 			return refresh()
@@ -224,23 +294,24 @@ func (x *Querier) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResu
 }
 
 func (x *Querier) get(ctx context.Context, query string, args []any) (*QueryItem, error) {
-	// prepare the query key
+	cacher := x.cfg().cacher
+	if cacher == nil {
+		return nil, nil
+	}
+
 	key := &QueryKey{
 		SQL:  query,
 		Args: args,
 	}
 
-	// get the cached item
-	item, err := x.Cacher.Get(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-
-	// done!
-	return item, err
+	return cacher.Get(ctx, key)
 }
 
 func (x *Querier) set(ctx context.Context, key *QueryKey, item *QueryItem, opts *QueryOptions) error {
+	cacher := x.cfg().cacher
+	if cacher == nil || opts == nil {
+		return nil
+	}
 	if opts.MaxLifetime == 0 {
 		return nil
 	}
@@ -251,97 +322,92 @@ func (x *Querier) set(ctx context.Context, key *QueryKey, item *QueryItem, opts 
 	if opts.MaxRows > 0 && count > opts.MaxRows {
 		return nil
 	}
-	return x.Cacher.Set(ctx, key, item, opts.MaxLifetime)
+	return cacher.Set(ctx, key, item, opts.MaxLifetime)
 }
 
-func (x *Querier) options(query string) *QueryOptions {
+func (x *Querier) options(query string) (*QueryOptions, error) {
 	options, err := ParseQueryOptions(query)
 	if err != nil {
-		return x.Options
+		return nil, err
 	}
 	if options == nil {
-		return x.Options
+		return x.cfg().options, nil
 	}
-	return options
+	return options, nil
 }
 
-var _ pgx.Tx = &QuerierTx{}
+var _ pgx.Tx = (*QuerierTx)(nil)
 
-// Querier is a wrapper around pgx.Conn that caches prepared statements.
+// QuerierTx wraps a [pgx.Tx] with the caching configuration of its parent [Querier].
 type QuerierTx struct {
-	// Querier is the query executor.
-	Tx pgx.Tx
-	// Options is the cache options.
-	Options *QueryOptions
-	// Cacher is the cache store.
-	Cacher QueryCacher
+	tx     pgx.Tx
+	config *config
 }
 
-// Begin implements pgx.Tx.
+// Begin implements [pgx.Tx].
 func (q *QuerierTx) Begin(ctx context.Context) (pgx.Tx, error) {
 	return q.Queryable().Begin(ctx)
 }
 
-// Commit implements pgx.Tx.
+// Commit implements [pgx.Tx].
 func (q *QuerierTx) Commit(ctx context.Context) error {
-	return q.Tx.Commit(ctx)
+	return q.tx.Commit(ctx)
 }
 
-// Rollback implements pgx.Tx.
+// Rollback implements [pgx.Tx].
 func (q *QuerierTx) Rollback(ctx context.Context) error {
-	return q.Tx.Rollback(ctx)
+	return q.tx.Rollback(ctx)
 }
 
-// Conn implements pgx.Tx.
+// Conn implements [pgx.Tx].
 func (q *QuerierTx) Conn() *pgx.Conn {
-	return q.Tx.Conn()
+	return q.tx.Conn()
 }
 
-// CopyFrom implements pgx.Tx.
+// CopyFrom implements [pgx.Tx].
 func (q *QuerierTx) CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, source pgx.CopyFromSource) (int64, error) {
 	return q.Queryable().CopyFrom(ctx, table, columns, source)
 }
 
-// Exec implements pgx.Tx.
+// Exec implements [pgx.Tx].
 func (q *QuerierTx) Exec(ctx context.Context, query string, args ...any) (commandTag pgconn.CommandTag, err error) {
 	return q.Queryable().Exec(ctx, query, args...)
 }
 
-// LargeObjects implements pgx.Tx.
+// LargeObjects implements [pgx.Tx].
 func (q *QuerierTx) LargeObjects() pgx.LargeObjects {
-	return q.Tx.LargeObjects()
+	return q.tx.LargeObjects()
 }
 
-// Prepare implements pgx.Tx.
+// Prepare implements [pgx.Tx].
 func (q *QuerierTx) Prepare(ctx context.Context, name string, query string) (*pgconn.StatementDescription, error) {
-	return q.Tx.Prepare(ctx, name, query)
+	return q.tx.Prepare(ctx, name, query)
 }
 
-// Query implements pgx.Tx.
+// Query implements [pgx.Tx].
 func (q *QuerierTx) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
 	return q.Queryable().Query(ctx, query, args...)
 }
 
-// QueryRow implements pgx.Tx.
+// QueryRow implements [pgx.Tx].
 func (q *QuerierTx) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
 	return q.Queryable().QueryRow(ctx, query, args...)
 }
 
-// SendBatch implements pgx.Tx.
+// SendBatch implements [pgx.Tx].
 func (q *QuerierTx) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
 	return q.Queryable().SendBatch(ctx, batch)
 }
 
-// Queryable returns the query executor.
+// Queryable returns a [Querier] scoped to this transaction.
 func (q *QuerierTx) Queryable() Queryable {
 	return &Querier{
-		Querier: q.Tx,
-		Cacher:  q.Cacher,
-		Options: q.Options,
+		querier: q.tx,
+		config:  q.config,
 	}
 }
 
-var _ pgx.Row = &Row{}
+var _ pgx.Row = (*Row)(nil)
 
 // Row is a wrapper around pgx.Row.
 type Row struct {
@@ -351,8 +417,8 @@ type Row struct {
 
 // Scan implements pgx.Row.
 func (r *Row) Scan(values ...any) error {
-	if len(r.item.Rows) <= 0 {
-		return io.EOF
+	if r == nil || r.item == nil || len(r.item.Rows) <= 0 {
+		return pgx.ErrNoRows
 	}
 
 	// prepare the scanner
@@ -366,9 +432,9 @@ func (r *Row) Scan(values ...any) error {
 	return scanner.Scan(values...)
 }
 
-var _ pgx.Row = &RowRecorder{}
+var _ pgx.Row = (*RowRecorder)(nil)
 
-// RowRecorder is a wrapper around pgx.Row that records the error.
+// RowRecorder is a wrapper around pgx.Row that records the row for caching.
 type RowRecorder struct {
 	rows   pgx.Rows
 	result *QueryItem
@@ -404,25 +470,36 @@ func (r *RowRecorder) Scan(values ...any) error {
 		return err
 	}
 
-	// done!
-	return r.cache(r.result)
-}
-
-// RawValues returns the raw values.
-func (r *RowRecorder) RawValues() [][]byte {
-	source := r.rows.RawValues()
-	target := make([][]byte, len(source))
-
-	for index, row := range source {
-		data := make([]byte, len(row))
-		copy(data, row)
-		target[index] = data
+	// best-effort cache write; do not fail a valid query on cache error
+	if r.cache != nil {
+		_ = r.cache(r.result)
 	}
 
+	return nil
+}
+
+// RawValues returns a deep copy of the current row's raw values.
+func (r *RowRecorder) RawValues() [][]byte {
+	return cloneRawValues(r.rows.RawValues())
+}
+
+func cloneRawValues(source [][]byte) [][]byte {
+	if source == nil {
+		return nil
+	}
+	target := make([][]byte, len(source))
+	for index, col := range source {
+		if col == nil {
+			continue
+		}
+		data := make([]byte, len(col))
+		copy(data, col)
+		target[index] = data
+	}
 	return target
 }
 
-var _ pgx.Row = &RowError{}
+var _ pgx.Row = (*RowError)(nil)
 
 // RowError is a wrapper around pgx.Row that returns an error.
 type RowError struct {
@@ -434,7 +511,7 @@ func (e RowError) Scan(values ...any) error {
 	return e.err
 }
 
-var _ pgx.Row = &RowScanner{}
+var _ pgx.Row = (*RowScanner)(nil)
 
 // RowScanner is a wrapper around pgx.Row that scans the values.
 type RowScanner struct {
@@ -449,7 +526,7 @@ func (r *RowScanner) Scan(values ...any) error {
 	return pgx.ScanRow(r.registry, r.fields, r.row, values...)
 }
 
-var _ pgx.Rows = &Rows{}
+var _ pgx.Rows = (*Rows)(nil)
 
 // Rows is a wrapper around pgx.Rows that caches the rows.
 type Rows struct {
@@ -493,11 +570,11 @@ func (r *Rows) Next() bool {
 // Scan implements pgx.Rows.
 func (r *Rows) Scan(values ...any) error {
 	if r.index < 0 {
-		return nil
+		return errBeforeNext
 	}
 
 	if r.index >= len(r.item.Rows) {
-		return io.EOF
+		return pgx.ErrNoRows
 	}
 
 	// prepare the row scanner
@@ -514,11 +591,11 @@ func (r *Rows) Scan(values ...any) error {
 // Values implements pgx.Rows.
 func (r *Rows) Values() ([]any, error) {
 	if r.index < 0 {
-		return []any{}, nil
+		return nil, errBeforeNext
 	}
 
 	if r.index >= len(r.item.Rows) {
-		return nil, io.EOF
+		return nil, pgx.ErrNoRows
 	}
 
 	// prepare the row scanner
@@ -555,14 +632,16 @@ func (r *Rows) TypeMap() *pgtype.Map {
 	return r.registry
 }
 
-var _ pgx.Rows = &RowsRecorder{}
+var _ pgx.Rows = (*RowsRecorder)(nil)
 
 // RowsRecorder is a wrapper around pgx.Rows that records the rows.
 type RowsRecorder struct {
-	err   error
-	rows  pgx.Rows
-	item  *QueryItem
-	cache func(*QueryItem) error
+	err       error
+	rows      pgx.Rows
+	item      *QueryItem
+	cache     func(*QueryItem) error
+	exhausted bool
+	closed    bool
 }
 
 // Err implements pgx.Rows.
@@ -582,19 +661,25 @@ func (r *RowsRecorder) Conn() *pgx.Conn {
 
 // Close implements pgx.Rows.
 func (r *RowsRecorder) Close() {
-	// we should cache the item if there is no error
-	if err := r.rows.Err(); err == nil {
-		// cache the command tag and field descriptions
+	if r.closed {
+		return
+	}
+	r.closed = true
+
+	rowsErr := r.rows.Err()
+	if r.exhausted && rowsErr == nil {
+		// cache the command tag and field descriptions while rows is open
 		r.item.CommandTag = r.rows.CommandTag().String()
 		r.item.Fields = r.rows.FieldDescriptions()
-		// cache the item
-		if err := r.cache(r.item); err != nil {
-			r.err = err
-		}
 	}
 
 	// close the rows
 	r.rows.Close()
+
+	// only cache complete, error-free results; do not fail caller on cache write error
+	if r.exhausted && rowsErr == nil && r.rows.Err() == nil && r.cache != nil {
+		_ = r.cache(r.item)
+	}
 }
 
 // CommandTag implements pgx.Rows.
@@ -611,19 +696,13 @@ func (r *RowsRecorder) FieldDescriptions() []pgconn.FieldDescription {
 func (r *RowsRecorder) Next() bool {
 	// move to the next row
 	if r.rows.Next() {
-		recorder := &RowRecorder{
-			rows:   r,
-			result: r.item,
-			cache:  r.cache,
-		}
-
-		row := recorder.RawValues()
 		// add the row
-		r.item.Rows = append(r.item.Rows, row)
+		r.item.Rows = append(r.item.Rows, cloneRawValues(r.rows.RawValues()))
 		// done!
 		return true
 	}
 
+	r.exhausted = true
 	return false
 }
 
@@ -647,7 +726,7 @@ func (r *RowsRecorder) TypeMap() *pgtype.Map {
 	return r.rows.TypeMap()
 }
 
-var _ pgx.Rows = &RowsError{}
+var _ pgx.Rows = (*RowsError)(nil)
 
 // RowsError is a wrapper around pgx.Rows that returns an error.
 type RowsError struct {
@@ -702,7 +781,7 @@ func (r *RowsError) TypeMap() *pgtype.Map {
 	return nil
 }
 
-var _ pgx.BatchResults = &BatchQuerier{}
+var _ pgx.BatchResults = (*BatchQuerier)(nil)
 
 // BatchQuerier is a wrapper around pgx.BatchResults that records the batch results.
 type BatchQuerier struct {
@@ -762,7 +841,7 @@ func (b *BatchQuerier) Tx() pgx.Tx {
 	return nil
 }
 
-var _ pgx.BatchResults = &BatchRecorder{}
+var _ pgx.BatchResults = (*BatchRecorder)(nil)
 
 // BatchRecorder is a wrapper around pgx.BatchResults that records the batch results.
 type BatchRecorder struct {
@@ -773,24 +852,26 @@ type BatchRecorder struct {
 
 // Exec implements pgx.BatchResults.
 func (b *BatchRecorder) Exec() (pgconn.CommandTag, error) {
+	b.index++
 	tag, err := b.batch.Exec()
 	if err != nil {
 		return tag, err
 	}
 
-	b.index++
 	// done!
 	return tag, nil
 }
 
 // Query implements pgx.BatchResults.
 func (b *BatchRecorder) Query() (pgx.Rows, error) {
+	index := b.index
+	b.index++
+
 	rows, err := b.batch.Query()
 	if err != nil {
 		return nil, err
 	}
 
-	index := b.index
 	// prepare record
 	recorder := &RowsRecorder{
 		rows: rows,
@@ -801,19 +882,20 @@ func (b *BatchRecorder) Query() (pgx.Rows, error) {
 		},
 	}
 
-	b.index++
 	// done!
 	return recorder, nil
 }
 
 // QueryRow implements pgx.BatchResults.
 func (b *BatchRecorder) QueryRow() pgx.Row {
+	index := b.index
+	b.index++
+
 	rows, err := b.batch.Query()
 	if err != nil {
 		return &RowError{err: err}
 	}
 
-	index := b.index
 	// prepare record
 	recorder := &RowRecorder{
 		rows:   rows,
@@ -824,7 +906,6 @@ func (b *BatchRecorder) QueryRow() pgx.Row {
 		},
 	}
 
-	b.index++
 	// done
 	return recorder
 }
@@ -837,4 +918,36 @@ func (b *BatchRecorder) Close() error {
 // Tx implements pgx.BatchResults. It returns the transaction begun by pgx.Batch.BeginTx, if any.
 func (b *BatchRecorder) Tx() pgx.Tx {
 	return b.batch.Tx()
+}
+
+var _ pgx.BatchResults = (*BatchError)(nil)
+
+// BatchError is a wrapper around pgx.BatchResults that returns an error.
+type BatchError struct {
+	err error
+}
+
+// Exec implements pgx.BatchResults.
+func (b *BatchError) Exec() (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, b.err
+}
+
+// Query implements pgx.BatchResults.
+func (b *BatchError) Query() (pgx.Rows, error) {
+	return nil, b.err
+}
+
+// QueryRow implements pgx.BatchResults.
+func (b *BatchError) QueryRow() pgx.Row {
+	return &RowError{err: b.err}
+}
+
+// Close implements pgx.BatchResults.
+func (b *BatchError) Close() error {
+	return b.err
+}
+
+// Tx implements pgx.BatchResults.
+func (b *BatchError) Tx() pgx.Tx {
+	return nil
 }

@@ -4,8 +4,8 @@
 [![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxcache)](https://github.com/pgx-contrib/pgxcache/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxcache.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxcache)
 [![License](https://img.shields.io/github/license/pgx-contrib/pgxcache)](LICENSE)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/pgx-contrib/pgxcache)](go.mod)
-[![pgx Version](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 
 Query result caching layer for [pgx v5](https://github.com/jackc/pgx).
 
@@ -33,16 +33,20 @@ if err != nil {
     panic(err)
 }
 
-querier := &pgxcache.Querier{
-    // Default options applied when a query has no inline annotations.
-    Options: &pgxcache.QueryOptions{
-        MinRows:     1,
-        MaxRows:     1000,
-        MaxLifetime: 30 * time.Second,
-    },
-    Cacher:  pgxcache.NewMemoryQueryCacher(),
-    Querier: pool,
+cacher, err := pgxcache.NewMemoryQueryCacher()
+if err != nil {
+    panic(err)
 }
+defer cacher.Close()
+
+querier := pgxcache.New(pool,
+    pgxcache.WithCacher(cacher),
+    // Default options applied when a query has no inline annotations.
+    pgxcache.WithMinRows(1),
+    pgxcache.WithMaxRows(1000),
+    pgxcache.WithMaxLifetime(30*time.Second),
+    pgxcache.IgnoreSQLContains("pg_catalog"),
+)
 
 rows, err := querier.Query(ctx, "SELECT id, name FROM users WHERE active = $1", true)
 ```
@@ -71,9 +75,11 @@ Implement the `QueryCacher` interface to use any cache backend:
 
 ```go
 type QueryCacher interface {
-    Get(context.Context, *QueryKey) (*QueryItem, error)
-    Set(context.Context, *QueryKey, *QueryItem, time.Duration) error
-    Reset(context.Context) error
+    Get(ctx context.Context, key *QueryKey) (*QueryItem, error)
+    Set(ctx context.Context, key *QueryKey, item *QueryItem, lifetime time.Duration) error
+    Delete(ctx context.Context, key *QueryKey) error
+    Reset(ctx context.Context) error
+    Close() error
 }
 ```
 
@@ -81,7 +87,7 @@ type QueryCacher interface {
 
 | Directive | Value | Description |
 |---|---|---|
-| `@cache-max-lifetime` | `<n>s`, `<n>m`, `<n>h` | How long to cache the result |
+| `@cache-max-lifetime` | `<n>s`, `<n>m`, `<n>h`, `<n>d` | How long to cache the result |
 | `@cache-min-rows` | `<n>` | Skip caching if the result has fewer than `n` rows |
 | `@cache-max-rows` | `<n>` | Skip caching if the result has more than `n` rows |
 

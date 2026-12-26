@@ -8,61 +8,91 @@ import (
 	"github.com/dgraph-io/ristretto/v2"
 )
 
-var _ QueryCacher = &MemoryQueryCacher{}
+var _ QueryCacher = (*MemoryQueryCacher)(nil)
 
-// MemoryQueryCacher is a simple in-memory cache implementation.
+// MemoryQueryCacher is an in-memory [QueryCacher] backed by ristretto.
 type MemoryQueryCacher struct {
 	cache *ristretto.Cache[string, []byte]
 }
 
-// NewMemoryQueryCacher creates a new MemoryCacher.
-func NewMemoryQueryCacher() *MemoryQueryCacher {
-	cache, _ := ristretto.NewCache(&ristretto.Config[string, []byte]{
-		MaxCost:     1 << 30,
-		NumCounters: 1e7,
-		BufferItems: 64,
+// NewMemoryQueryCacher creates a new [MemoryQueryCacher] configured with opts.
+func NewMemoryQueryCacher(opts ...MemoryOption) (*MemoryQueryCacher, error) {
+	cfg := newMemoryConfig(opts...)
+	cache, err := ristretto.NewCache(&ristretto.Config[string, []byte]{
+		MaxCost:     cfg.maxCost,
+		NumCounters: cfg.numCounters,
+		BufferItems: cfg.bufferItems,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("pgxcache: failed to initialize memory cache: %w", err)
+	}
 
 	return &MemoryQueryCacher{
 		cache: cache,
-	}
+	}, nil
 }
 
-// Get implements Cacher.
+// Get implements [QueryCacher].
 func (x *MemoryQueryCacher) Get(_ context.Context, key *QueryKey) (*QueryItem, error) {
-	// get the data from the cache
+	if x == nil || x.cache == nil || key == nil {
+		return nil, nil
+	}
+
 	data, ok := x.cache.Get(key.String())
 	if !ok {
 		return nil, nil
 	}
 
 	item := &QueryItem{}
-	// unmarshal the data into the item
-	if err := item.UnmarshalText(data); err != nil {
+	if err := item.UnmarshalBinary(data); err != nil {
 		return nil, err
 	}
 
 	return item, nil
 }
 
-// Set implements Cacher.
+// Set implements [QueryCacher].
 func (x *MemoryQueryCacher) Set(_ context.Context, key *QueryKey, item *QueryItem, lifetime time.Duration) error {
-	// marshal the item into bytes
-	data, err := item.MarshalText()
+	if x == nil || x.cache == nil || key == nil || item == nil {
+		return nil
+	}
+
+	data, err := item.MarshalBinary()
 	if err != nil {
 		return err
 	}
 
-	// using # of rows as cost
+	// using serialized byte length as cost
 	if ok := x.cache.SetWithTTL(key.String(), data, int64(len(data)), lifetime); !ok {
-		return fmt.Errorf("unable to set the item for key: %v", key.String())
+		return fmt.Errorf("pgxcache: unable to set item for key %s", key.String())
 	}
 
 	return nil
 }
 
-// Reset resets the cache.
+// Delete implements [QueryCacher].
+func (x *MemoryQueryCacher) Delete(_ context.Context, key *QueryKey) error {
+	if x == nil || x.cache == nil || key == nil {
+		return nil
+	}
+	x.cache.Del(key.String())
+	return nil
+}
+
+// Reset implements [QueryCacher].
 func (x *MemoryQueryCacher) Reset(_ context.Context) error {
+	if x == nil || x.cache == nil {
+		return nil
+	}
 	x.cache.Clear()
+	return nil
+}
+
+// Close implements [QueryCacher] and releases resources held by ristretto.
+func (x *MemoryQueryCacher) Close() error {
+	if x == nil || x.cache == nil {
+		return nil
+	}
+	x.cache.Close()
 	return nil
 }
