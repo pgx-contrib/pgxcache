@@ -53,40 +53,42 @@ type QueryItem struct {
 	Rows [][][]byte
 }
 
-var _ encoding.TextMarshaler = (*QueryItem)(nil)
+var _ encoding.BinaryMarshaler = (*QueryItem)(nil)
 
-// MarshalText implements encoding.TextMarshaler.
-func (q *QueryItem) MarshalText() ([]byte, error) {
+// queryItemAlias avoids infinite recursion because encoding/gob invokes
+// encoding.BinaryMarshaler/BinaryUnmarshaler when present on the encoded type.
+type queryItemAlias QueryItem
+
+// MarshalBinary implements [encoding.BinaryMarshaler].
+func (q *QueryItem) MarshalBinary() ([]byte, error) {
 	buffer := &bytes.Buffer{}
-	// encode the result
-	if err := gob.NewEncoder(buffer).Encode(q); err != nil {
+	if err := gob.NewEncoder(buffer).Encode((*queryItemAlias)(q)); err != nil {
 		return nil, err
 	}
 
 	return buffer.Bytes(), nil
 }
 
-var _ encoding.TextUnmarshaler = (*QueryItem)(nil)
+var _ encoding.BinaryUnmarshaler = (*QueryItem)(nil)
 
-// UnmarshalText implements encoding.TextUnmarshaler.
-func (q *QueryItem) UnmarshalText(data []byte) error {
-	buffer := &bytes.Buffer{}
-	buffer.Write(data)
-
-	// encode the result
-	return gob.NewDecoder(buffer).Decode(q)
+// UnmarshalBinary implements [encoding.BinaryUnmarshaler].
+func (q *QueryItem) UnmarshalBinary(data []byte) error {
+	buffer := bytes.NewBuffer(data)
+	return gob.NewDecoder(buffer).Decode((*queryItemAlias)(q))
 }
 
-// QueryCacher represents a backend cache that can be used by sqlcache package.
+// QueryCacher represents a backend cache store used by [Querier].
 type QueryCacher interface {
-	// Get must return a pointer to the item, a boolean representing whether
-	// item is present or not, and an error (must be nil when key is not
-	// present).
-	Get(context.Context, *QueryKey) (*QueryItem, error)
-	// Set sets the item into cache with the given TTL.
-	Set(context.Context, *QueryKey, *QueryItem, time.Duration) error
-	// Reset resets the cache
-	Reset(context.Context) error
+	// Get retrieves a cached item for key. It must return (nil, nil) on a cache miss.
+	Get(ctx context.Context, key *QueryKey) (*QueryItem, error)
+	// Set stores item under key with the given TTL duration.
+	Set(ctx context.Context, key *QueryKey, item *QueryItem, lifetime time.Duration) error
+	// Delete removes a single cached entry for key.
+	Delete(ctx context.Context, key *QueryKey) error
+	// Reset clears all entries in the cache.
+	Reset(ctx context.Context) error
+	// Close releases resources held by the cache backend.
+	Close() error
 }
 
 // QueryOptions represents the options that can be specified in a SQL query.

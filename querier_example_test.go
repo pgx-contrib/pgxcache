@@ -11,46 +11,41 @@ import (
 	"github.com/pgx-contrib/pgxcache"
 )
 
-func ExampleQuerier() {
-	config, err := pgxpool.ParseConfig(os.Getenv("PGX_DATABASE_URL"))
+func ExampleNew() {
+	dsn := os.Getenv("PGX_DATABASE_URL")
+	if dsn == "" {
+		return
+	}
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		panic(err)
 	}
+	defer pool.Close()
 
-	// create a new connection pool
-	conn, err := pgxpool.NewWithConfig(context.TODO(), config)
+	cacher, err := pgxcache.NewMemoryQueryCacher()
 	if err != nil {
 		panic(err)
 	}
-	// close the connection when the function returns
-	defer conn.Close()
+	defer cacher.Close()
 
-	// create a new querier
-	querier := &pgxcache.Querier{
-		// set the default query options, which can be overridden by the query
-		// -- @cache-min-rows 1
-		// -- @cache-max-rows 100
-		// -- @cache-max-lifetime 30s
-		Options: &pgxcache.QueryOptions{
-			MinRows:     1,
-			MaxRows:     100,
-			MaxLifetime: 30 * time.Second,
-		},
-		Cacher:  pgxcache.NewMemoryQueryCacher(),
-		Querier: conn,
-	}
+	querier := pgxcache.New(pool,
+		pgxcache.WithCacher(cacher),
+		pgxcache.WithMaxLifetime(30*time.Second),
+		pgxcache.WithMinRows(1),
+		pgxcache.WithMaxRows(100),
+		pgxcache.IgnoreSQLContains("pg_catalog"),
+	)
 
-	// create a new organization struct
 	type Organization struct {
 		Name string `db:"name"`
 	}
 
-	// fetch all the organizations
-	rows, err := querier.Query(context.TODO(), "SELECT * FROM organization")
+	rows, err := querier.Query(ctx, "SELECT * FROM organization")
 	if err != nil {
 		panic(err)
 	}
-	// close the rows when the function returns
 	defer rows.Close()
 
 	for rows.Next() {

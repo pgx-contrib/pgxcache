@@ -151,9 +151,11 @@ func (m *MockBatchResults) Close() error {
 var _ QueryCacher = (*MockCacher)(nil)
 
 type MockCacher struct {
-	GetFn   func(ctx context.Context, key *QueryKey) (*QueryItem, error)
-	SetFn   func(ctx context.Context, key *QueryKey, item *QueryItem, lifetime time.Duration) error
-	ResetFn func(ctx context.Context) error
+	GetFn    func(ctx context.Context, key *QueryKey) (*QueryItem, error)
+	SetFn    func(ctx context.Context, key *QueryKey, item *QueryItem, lifetime time.Duration) error
+	DeleteFn func(ctx context.Context, key *QueryKey) error
+	ResetFn  func(ctx context.Context) error
+	CloseFn  func() error
 }
 
 func (m *MockCacher) Get(ctx context.Context, key *QueryKey) (*QueryItem, error) {
@@ -170,9 +172,23 @@ func (m *MockCacher) Set(ctx context.Context, key *QueryKey, item *QueryItem, li
 	return nil
 }
 
+func (m *MockCacher) Delete(ctx context.Context, key *QueryKey) error {
+	if m.DeleteFn != nil {
+		return m.DeleteFn(ctx, key)
+	}
+	return nil
+}
+
 func (m *MockCacher) Reset(ctx context.Context) error {
 	if m.ResetFn != nil {
 		return m.ResetFn(ctx)
+	}
+	return nil
+}
+
+func (m *MockCacher) Close() error {
+	if m.CloseFn != nil {
+		return m.CloseFn()
 	}
 	return nil
 }
@@ -298,7 +314,7 @@ var _ = Describe("ParseQueryOptions", func() {
 })
 
 var _ = Describe("QueryItem", func() {
-	It("roundtrips via MarshalText/UnmarshalText", func() {
+	It("roundtrips via MarshalBinary/UnmarshalBinary", func() {
 		original := &QueryItem{
 			CommandTag: "SELECT 2",
 			Fields: []pgconn.FieldDescription{
@@ -311,12 +327,12 @@ var _ = Describe("QueryItem", func() {
 			},
 		}
 
-		data, err := original.MarshalText()
+		data, err := original.MarshalBinary()
 		Expect(err).To(BeNil())
 		Expect(data).NotTo(BeEmpty())
 
 		decoded := &QueryItem{}
-		Expect(decoded.UnmarshalText(data)).To(Succeed())
+		Expect(decoded.UnmarshalBinary(data)).To(Succeed())
 		Expect(decoded.CommandTag).To(Equal(original.CommandTag))
 		Expect(decoded.Fields).To(HaveLen(2))
 		Expect(decoded.Rows).To(HaveLen(2))
@@ -335,13 +351,24 @@ var _ = Describe("MemoryQueryCacher", func() {
 
 	BeforeEach(func() {
 		ctx = context.Background()
-		cacher = NewMemoryQueryCacher()
+		var err error
+		cacher, err = NewMemoryQueryCacher(
+			WithMemoryMaxCost(1<<20),
+			WithMemoryNumCounters(1e4),
+			WithMemoryBufferItems(64),
+			nil,
+		)
+		Expect(err).NotTo(HaveOccurred())
 		key = &QueryKey{SQL: "SELECT 1", Args: nil}
 		item = &QueryItem{
 			CommandTag: "SELECT 1",
 			Fields:     []pgconn.FieldDescription{{Name: "n", DataTypeOID: 25}},
 			Rows:       [][][]byte{{[]byte("hello")}},
 		}
+	})
+
+	AfterEach(func() {
+		Expect(cacher.Close()).To(Succeed())
 	})
 
 	It("returns nil for missing key", func() {
@@ -357,6 +384,16 @@ var _ = Describe("MemoryQueryCacher", func() {
 		Expect(err).To(BeNil())
 		Expect(result).NotTo(BeNil())
 		Expect(result.CommandTag).To(Equal(item.CommandTag))
+	})
+
+	It("removes a single item via Delete", func() {
+		Expect(cacher.Set(ctx, key, item, time.Minute)).To(Succeed())
+		cacher.cache.Wait()
+		Expect(cacher.Delete(ctx, key)).To(Succeed())
+		cacher.cache.Wait()
+		result, err := cacher.Get(ctx, key)
+		Expect(err).To(BeNil())
+		Expect(result).To(BeNil())
 	})
 
 	It("returns nil after Reset", func() {
@@ -385,14 +422,12 @@ var _ = Describe("Querier.set()", func() {
 		item = &QueryItem{
 			Rows: [][][]byte{{[]byte("val")}},
 		}
-		querier = &Querier{
-			Cacher: &MockCacher{
-				SetFn: func(_ context.Context, _ *QueryKey, _ *QueryItem, _ time.Duration) error {
-					setCalled = true
-					return nil
-				},
+		querier = New(nil, WithCacher(&MockCacher{
+			SetFn: func(_ context.Context, _ *QueryKey, _ *QueryItem, _ time.Duration) error {
+				setCalled = true
+				return nil
 			},
-		}
+		}))
 	})
 
 	It("skips cache when MaxLifetime is 0", func() {
@@ -1047,15 +1082,12 @@ var _ = Describe("Querier safety and P0 guarantees", func() {
 	It("Exec never consults cache", func() {
 		getCalled := false
 		stub := &stubQueryable{}
-		q := &Querier{
-			Querier: stub,
-			Cacher: &MockCacher{
-				GetFn: func(context.Context, *QueryKey) (*QueryItem, error) {
-					getCalled = true
-					return &QueryItem{CommandTag: "CACHED 1"}, nil
-				},
+		q := New(stub, WithCacher(&MockCacher{
+			GetFn: func(context.Context, *QueryKey) (*QueryItem, error) {
+				getCalled = true
+				return &QueryItem{CommandTag: "CACHED 1"}, nil
 			},
-		}
+		}))
 		tag, err := q.Exec(context.Background(), "UPDATE t SET x = 1")
 		Expect(err).To(Succeed())
 		Expect(tag.String()).To(Equal("UPDATE 1"))
@@ -1064,10 +1096,7 @@ var _ = Describe("Querier safety and P0 guarantees", func() {
 	})
 
 	It("surfaces ParseQueryOptions errors from Query and QueryRow", func() {
-		q := &Querier{
-			Querier: &stubQueryable{},
-			Cacher:  &MockCacher{},
-		}
+		q := New(&stubQueryable{}, WithCacher(&MockCacher{}))
 		_, err := q.Query(context.Background(), "SELECT 1 -- @cache-max-lifetime bad")
 		Expect(err).To(HaveOccurred())
 
@@ -1075,11 +1104,74 @@ var _ = Describe("Querier safety and P0 guarantees", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
+	It("respects filters (IgnoreSQLContains, Accept, Ignore)", func() {
+		getCalled := false
+		q := New(
+			&stubQueryable{},
+			nil,
+			WithCacher(&MockCacher{
+				GetFn: func(context.Context, *QueryKey) (*QueryItem, error) {
+					getCalled = true
+					return nil, nil
+				},
+			}),
+			WithMaxLifetime(time.Minute),
+			WithMinRows(0),
+			WithMaxRows(100),
+			IgnoreSQLContains("pg_catalog", ""),
+		)
+		rows, err := q.Query(context.Background(), "SELECT * FROM pg_catalog.pg_tables")
+		Expect(err).To(Succeed())
+		rows.Close()
+		Expect(getCalled).To(BeFalse())
+
+		q2 := New(
+			&stubQueryable{},
+			WithCacher(&MockCacher{
+				GetFn: func(context.Context, *QueryKey) (*QueryItem, error) {
+					getCalled = true
+					return nil, nil
+				},
+			}),
+			WithMaxLifetime(time.Minute),
+			Accept(func(_ context.Context, ev Event) bool { return ev.SQL == "SELECT 1" }),
+			Ignore(func(_ context.Context, ev Event) bool { return false }),
+		)
+		rows2, err := q2.Query(context.Background(), "SELECT 1")
+		Expect(err).To(Succeed())
+		rows2.Close()
+		Expect(getCalled).To(BeTrue())
+	})
+
+	It("invokes WithErrorHandler on cache write failure without failing query", func() {
+		var handledErr error
+		q := New(
+			&stubQueryable{},
+			WithCacher(&MockCacher{
+				SetFn: func(context.Context, *QueryKey, *QueryItem, time.Duration) error {
+					return errors.New("cache down")
+				},
+			}),
+			WithMaxLifetime(time.Minute),
+			WithErrorHandler(func(_ context.Context, err error) {
+				handledErr = err
+			}),
+		)
+		rows, err := q.Query(context.Background(), "SELECT 1")
+		Expect(err).To(Succeed())
+		for rows.Next() {
+		}
+		rows.Close()
+		Expect(rows.Err()).To(BeNil())
+		Expect(handledErr).To(MatchError("cache down"))
+	})
+
 	It("MemoryQueryCacher.Close does not panic", func() {
-		c := NewMemoryQueryCacher()
-		Expect(func() { c.Close() }).NotTo(Panic())
+		c, err := NewMemoryQueryCacher()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Close()).To(Succeed())
 		var nilC *MemoryQueryCacher
-		Expect(func() { nilC.Close() }).NotTo(Panic())
+		Expect(nilC.Close()).To(Succeed())
 	})
 })
 
@@ -1107,17 +1199,18 @@ var _ = Describe("Integration", Ordered, func() {
 		pool, err = pgxpool.New(ctx, dsn)
 		Expect(err).To(Succeed())
 
-		cacher = NewMemoryQueryCacher()
-		q = &Querier{
-			Querier: pool,
-			Cacher:  cacher,
-			Options: &QueryOptions{
-				MaxLifetime: time.Minute,
-			},
-		}
+		cacher, err = NewMemoryQueryCacher()
+		Expect(err).To(Succeed())
+		q = New(pool,
+			WithCacher(cacher),
+			WithMaxLifetime(time.Minute),
+		)
 	})
 
 	AfterAll(func() {
+		if cacher != nil {
+			_ = cacher.Close()
+		}
 		if pool != nil {
 			pool.Close()
 		}
