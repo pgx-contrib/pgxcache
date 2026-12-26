@@ -14,6 +14,7 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	. "github.com/onsi/ginkgo/v2"
@@ -166,6 +167,74 @@ var _ = Describe("DynamoQueryCacher", func() {
 			err := cacher.Reset(ctx)
 			Expect(err).To(MatchError(context.DeadlineExceeded))
 			Expect(batchCalls.Load()).To(BeNumerically(">=", 1))
+		})
+
+		It("covers NewDynamoQueryCacher, Set, Delete, Get miss/error, and Reset happy path", func() {
+			c, err := NewDynamoQueryCacher(
+				context.Background(),
+				"queries",
+				nil,
+				WithAWSOptions(
+					nil,
+					awsconfig.WithRegion("us-east-1"),
+					awsconfig.WithCredentialsProvider(testAWSConfig().Credentials),
+				),
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.Table).To(Equal("queries"))
+
+			_, err = NewDynamoQueryCacher(
+				context.Background(),
+				"queries",
+				WithAWSOptions(func(*awsconfig.LoadOptions) error { return fmt.Errorf("config load failed") }),
+			)
+			Expect(err).To(MatchError("config load failed"))
+
+			var putCalled, deleteCalled, batchCalled bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+				target := r.Header.Get("X-Amz-Target")
+				switch {
+				case strings.HasSuffix(target, ".PutItem"):
+					putCalled = true
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				case strings.HasSuffix(target, ".DeleteItem"):
+					deleteCalled = true
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				case strings.HasSuffix(target, ".GetItem"):
+					// Empty response -> dynamo.ErrNotFound
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				case strings.HasSuffix(target, ".Scan"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"Items": []map[string]any{
+							{"query_id": map[string]string{"S": "k1"}},
+						},
+					})
+				case strings.HasSuffix(target, ".BatchWriteItem"):
+					batchCalled = true
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				}
+			}))
+			defer srv.Close()
+
+			client := dynamodb.NewFromConfig(testAWSConfig(), func(o *dynamodb.Options) {
+				o.BaseEndpoint = awssdk.String(srv.URL)
+			})
+			cacher := &DynamoQueryCacher{Client: client, Table: "queries"}
+			key := &pgxcache.QueryKey{SQL: "SELECT 1"}
+
+			Expect(cacher.Set(context.Background(), key, &pgxcache.QueryItem{CommandTag: "SELECT 1"}, time.Minute)).To(Succeed())
+			Expect(putCalled).To(BeTrue())
+
+			got, err := cacher.Get(context.Background(), key)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).To(BeNil())
+
+			Expect(cacher.Delete(context.Background(), key)).To(Succeed())
+			Expect(deleteCalled).To(BeTrue())
+
+			Expect(cacher.Reset(context.Background())).To(Succeed())
+			Expect(batchCalled).To(BeTrue())
 		})
 	})
 
@@ -333,6 +402,91 @@ var _ = Describe("S3QueryCacher", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("k1"))
 			Expect(err.Error()).To(ContainSubstring("k2"))
+		})
+
+		It("covers NewS3QueryCacher, Set, Delete, Get expired/NoSuchKey, and Reset happy path", func() {
+			c, err := NewS3QueryCacher(
+				context.Background(),
+				"queries",
+				WithAWSOptions(
+					awsconfig.WithRegion("us-east-1"),
+					awsconfig.WithCredentialsProvider(testAWSConfig().Credentials),
+				),
+			)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c.Bucket).To(Equal("queries"))
+
+			_, err = NewS3QueryCacher(
+				context.Background(),
+				"queries",
+				WithAWSOptions(func(*awsconfig.LoadOptions) error { return fmt.Errorf("s3 config load failed") }),
+			)
+			Expect(err).To(MatchError("s3 config load failed"))
+
+			var mode string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPut:
+					w.WriteHeader(http.StatusOK)
+				case http.MethodDelete:
+					if mode == "nosuchkey" {
+						w.Header().Set("Content-Type", "application/xml")
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>not found</Message></Error>`)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case http.MethodGet:
+					if r.URL.Query().Get("list-type") == "2" {
+						w.Header().Set("Content-Type", "application/xml")
+						if mode == "empty" {
+							_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>queries</Name><IsTruncated>false</IsTruncated></ListBucketResult>`)
+							return
+						}
+						_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>queries</Name><IsTruncated>false</IsTruncated><Contents><Key>k1</Key></Contents></ListBucketResult>`)
+						return
+					}
+					if mode == "expired" {
+						w.Header().Set("x-amz-meta-expires-at", time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano))
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>not found</Message></Error>`)
+				case http.MethodPost:
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
+				}
+			}))
+			defer srv.Close()
+
+			client := s3.NewFromConfig(testAWSConfig(), func(o *s3.Options) {
+				o.BaseEndpoint = awssdk.String(srv.URL)
+				o.UsePathStyle = true
+			})
+			cacher := &S3QueryCacher{Client: client, Bucket: "queries"}
+			key := &pgxcache.QueryKey{SQL: "SELECT 1"}
+
+			Expect(cacher.Set(context.Background(), key, &pgxcache.QueryItem{CommandTag: "SELECT 1"}, time.Minute)).To(Succeed())
+
+			mode = "expired"
+			got, err := cacher.Get(context.Background(), key)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).To(BeNil())
+
+			mode = "nosuchkey"
+			got, err = cacher.Get(context.Background(), key)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).To(BeNil())
+
+			Expect(cacher.Delete(context.Background(), key)).To(Succeed())
+			mode = "ok"
+			Expect(cacher.Delete(context.Background(), key)).To(Succeed())
+
+			Expect(cacher.Reset(context.Background())).To(Succeed())
+			mode = "empty"
+			Expect(cacher.Reset(context.Background())).To(Succeed())
 		})
 	})
 
