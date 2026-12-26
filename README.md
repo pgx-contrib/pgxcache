@@ -4,8 +4,8 @@
 [![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxcache)](https://github.com/pgx-contrib/pgxcache/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxcache.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxcache)
 [![License](https://img.shields.io/github/license/pgx-contrib/pgxcache)](LICENSE)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/pgx-contrib/pgxcache)](go.mod)
-[![pgx Version](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 
 Query result caching layer for [pgx v5](https://github.com/jackc/pgx).
 

@@ -25,7 +25,7 @@ type Queryable interface {
 	CopyFrom(ctx context.Context, table pgx.Identifier, columns []string, source pgx.CopyFromSource) (int64, error)
 }
 
-var _ Queryable = &Querier{}
+var _ Queryable = (*Querier)(nil)
 
 // Querier is a wrapper around pgx.Conn that caches prepared statements.
 type Querier struct {
@@ -265,7 +265,7 @@ func (x *Querier) options(query string) *QueryOptions {
 	return options
 }
 
-var _ pgx.Tx = &QuerierTx{}
+var _ pgx.Tx = (*QuerierTx)(nil)
 
 // Querier is a wrapper around pgx.Conn that caches prepared statements.
 type QuerierTx struct {
@@ -341,7 +341,7 @@ func (q *QuerierTx) Queryable() Queryable {
 	}
 }
 
-var _ pgx.Row = &Row{}
+var _ pgx.Row = (*Row)(nil)
 
 // Row is a wrapper around pgx.Row.
 type Row struct {
@@ -366,7 +366,7 @@ func (r *Row) Scan(values ...any) error {
 	return scanner.Scan(values...)
 }
 
-var _ pgx.Row = &RowRecorder{}
+var _ pgx.Row = (*RowRecorder)(nil)
 
 // RowRecorder is a wrapper around pgx.Row that records the error.
 type RowRecorder struct {
@@ -422,7 +422,7 @@ func (r *RowRecorder) RawValues() [][]byte {
 	return target
 }
 
-var _ pgx.Row = &RowError{}
+var _ pgx.Row = (*RowError)(nil)
 
 // RowError is a wrapper around pgx.Row that returns an error.
 type RowError struct {
@@ -434,7 +434,7 @@ func (e RowError) Scan(values ...any) error {
 	return e.err
 }
 
-var _ pgx.Row = &RowScanner{}
+var _ pgx.Row = (*RowScanner)(nil)
 
 // RowScanner is a wrapper around pgx.Row that scans the values.
 type RowScanner struct {
@@ -449,7 +449,7 @@ func (r *RowScanner) Scan(values ...any) error {
 	return pgx.ScanRow(r.registry, r.fields, r.row, values...)
 }
 
-var _ pgx.Rows = &Rows{}
+var _ pgx.Rows = (*Rows)(nil)
 
 // Rows is a wrapper around pgx.Rows that caches the rows.
 type Rows struct {
@@ -555,7 +555,7 @@ func (r *Rows) TypeMap() *pgtype.Map {
 	return r.registry
 }
 
-var _ pgx.Rows = &RowsRecorder{}
+var _ pgx.Rows = (*RowsRecorder)(nil)
 
 // RowsRecorder is a wrapper around pgx.Rows that records the rows.
 type RowsRecorder struct {
@@ -647,7 +647,7 @@ func (r *RowsRecorder) TypeMap() *pgtype.Map {
 	return r.rows.TypeMap()
 }
 
-var _ pgx.Rows = &RowsError{}
+var _ pgx.Rows = (*RowsError)(nil)
 
 // RowsError is a wrapper around pgx.Rows that returns an error.
 type RowsError struct {
@@ -702,7 +702,7 @@ func (r *RowsError) TypeMap() *pgtype.Map {
 	return nil
 }
 
-var _ pgx.BatchResults = &BatchQuerier{}
+var _ pgx.BatchResults = (*BatchQuerier)(nil)
 
 // BatchQuerier is a wrapper around pgx.BatchResults that records the batch results.
 type BatchQuerier struct {
@@ -762,7 +762,7 @@ func (b *BatchQuerier) Tx() pgx.Tx {
 	return nil
 }
 
-var _ pgx.BatchResults = &BatchRecorder{}
+var _ pgx.BatchResults = (*BatchRecorder)(nil)
 
 // BatchRecorder is a wrapper around pgx.BatchResults that records the batch results.
 type BatchRecorder struct {

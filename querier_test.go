@@ -19,7 +19,7 @@ import (
 // Mock types
 // ---------------------------------------------------------------------------
 
-var _ pgx.Rows = &MockRows{}
+var _ pgx.Rows = (*MockRows)(nil)
 
 type MockRows struct {
 	CloseFn             func()
@@ -103,7 +103,7 @@ func (m *MockRows) TypeMap() *pgtype.Map {
 	return nil
 }
 
-var _ pgx.BatchResults = &MockBatchResults{}
+var _ pgx.BatchResults = (*MockBatchResults)(nil)
 
 type MockBatchResults struct {
 	ExecFn     func() (pgconn.CommandTag, error)
@@ -148,7 +148,7 @@ func (m *MockBatchResults) Close() error {
 	return nil
 }
 
-var _ QueryCacher = &MockCacher{}
+var _ QueryCacher = (*MockCacher)(nil)
 
 type MockCacher struct {
 	GetFn   func(ctx context.Context, key *QueryKey) (*QueryItem, error)

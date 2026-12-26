@@ -42,7 +42,7 @@ type QueryItem struct {
 	Rows [][][]byte
 }
 
-var _ encoding.TextMarshaler = &QueryItem{}
+var _ encoding.TextMarshaler = (*QueryItem)(nil)
 
 // MarshalText implements encoding.TextMarshaler.
 func (q *QueryItem) MarshalText() ([]byte, error) {
@@ -55,7 +55,7 @@ func (q *QueryItem) MarshalText() ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
-var _ encoding.TextUnmarshaler = &QueryItem{}
+var _ encoding.TextUnmarshaler = (*QueryItem)(nil)
 
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (q *QueryItem) UnmarshalText(data []byte) error {

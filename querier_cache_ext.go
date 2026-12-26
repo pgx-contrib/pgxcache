@@ -8,7 +8,7 @@ import (
 	"github.com/dgraph-io/ristretto/v2"
 )
 
-var _ QueryCacher = &MemoryQueryCacher{}
+var _ QueryCacher = (*MemoryQueryCacher)(nil)
 
 // MemoryQueryCacher is a simple in-memory cache implementation.
 type MemoryQueryCacher struct {
