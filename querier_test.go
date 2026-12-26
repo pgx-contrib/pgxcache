@@ -199,6 +199,19 @@ var _ = Describe("QueryKey", func() {
 			key2 := &QueryKey{SQL: "SELECT $1", Args: []any{2}}
 			Expect(key1.String()).NotTo(Equal(key2.String()))
 		})
+
+		It("handles nil key without panicking", func() {
+			var key *QueryKey
+			Expect(key.String()).To(Equal(""))
+		})
+
+		It("handles unhashable args without panicking", func() {
+			key := &QueryKey{SQL: "SELECT $1", Args: []any{func() {}}}
+			Expect(func() {
+				s := key.String()
+				Expect(s).NotTo(BeEmpty())
+			}).NotTo(Panic())
+		})
 	})
 })
 
@@ -252,9 +265,34 @@ var _ = Describe("ParseQueryOptions", func() {
 		Expect(opts.MaxRows).To(Equal(50))
 	})
 
+	It("parses @cache-max-lifetime with days", func() {
+		opts, err := ParseQueryOptions("SELECT 1 -- @cache-max-lifetime 30d")
+		Expect(err).To(BeNil())
+		Expect(opts).NotTo(BeNil())
+		Expect(opts.MaxLifetime).To(Equal(30 * 24 * time.Hour))
+	})
+
+	It("parses annotations inside block comments", func() {
+		opts, err := ParseQueryOptions("/* @cache-max-lifetime 10s @cache-max-rows 50 */ SELECT 1")
+		Expect(err).To(BeNil())
+		Expect(opts).NotTo(BeNil())
+		Expect(opts.MaxLifetime).To(Equal(10 * time.Second))
+		Expect(opts.MaxRows).To(Equal(50))
+	})
+
+	It("ignores annotations inside SQL string literals and dollar-quoted strings", func() {
+		opts, err := ParseQueryOptions("SELECT '-- @cache-max-lifetime 10s', $$-- @cache-max-rows 5$$")
+		Expect(err).To(BeNil())
+		Expect(opts).To(BeNil())
+	})
+
 	It("returns error for invalid lifetime value", func() {
-		// "30d" matches the regex [smhd] but time.ParseDuration rejects "d"
-		_, err := ParseQueryOptions("SELECT 1 -- @cache-max-lifetime 30d")
+		_, err := ParseQueryOptions("SELECT 1 -- @cache-max-lifetime 30x")
+		Expect(err).NotTo(BeNil())
+	})
+
+	It("returns error for negative min-rows", func() {
+		_, err := ParseQueryOptions("SELECT 1 -- @cache-min-rows -1")
 		Expect(err).NotTo(BeNil())
 	})
 })
@@ -412,10 +450,10 @@ var _ = Describe("Row", func() {
 			Expect(name).To(Equal("hello"))
 		})
 
-		It("returns io.EOF when item has no rows", func() {
+		It("returns pgx.ErrNoRows when item has no rows", func() {
 			item := &QueryItem{Rows: [][][]byte{}}
 			row := &Row{item: item, registry: pgtype.NewMap()}
-			Expect(row.Scan()).To(Equal(io.EOF))
+			Expect(row.Scan()).To(Equal(pgx.ErrNoRows))
 		})
 	})
 })
@@ -482,6 +520,25 @@ var _ = Describe("Rows", func() {
 
 	It("Err returns nil", func() {
 		Expect(rows.Err()).To(BeNil())
+	})
+
+	It("Scan returns error before Next and pgx.ErrNoRows after exhaustion", func() {
+		var val string
+		Expect(rows.Scan(&val)).To(HaveOccurred())
+		Expect(rows.Next()).To(BeTrue())
+		Expect(rows.Next()).To(BeTrue())
+		Expect(rows.Next()).To(BeFalse())
+		Expect(rows.Scan(&val)).To(Equal(pgx.ErrNoRows))
+	})
+
+	It("Values returns error before Next and pgx.ErrNoRows after exhaustion", func() {
+		_, err := rows.Values()
+		Expect(err).To(HaveOccurred())
+		Expect(rows.Next()).To(BeTrue())
+		Expect(rows.Next()).To(BeTrue())
+		Expect(rows.Next()).To(BeFalse())
+		_, err = rows.Values()
+		Expect(err).To(Equal(pgx.ErrNoRows))
 	})
 
 	It("TypeMap returns the registry", func() {
@@ -600,12 +657,13 @@ var _ = Describe("RowsRecorder", func() {
 		Expect(item.Rows).To(HaveLen(2))
 	})
 
-	It("caches item on Close when no error", func() {
+	It("caches item on Close when exhausted and no error", func() {
 		var cached *QueryItem
 		fields := []pgconn.FieldDescription{{Name: "v", DataTypeOID: 25}}
 		cmdTag := pgconn.NewCommandTag("SELECT 1")
 
 		mockRows := &MockRows{
+			NextFn:              func() bool { return false },
 			ErrFn:               func() error { return nil },
 			CommandTagFn:        func() pgconn.CommandTag { return cmdTag },
 			FieldDescriptionsFn: func() []pgconn.FieldDescription { return fields },
@@ -620,11 +678,54 @@ var _ = Describe("RowsRecorder", func() {
 				return nil
 			},
 		}
+		Expect(recorder.Next()).To(BeFalse())
 		recorder.Close()
+		recorder.Close() // idempotent
 
 		Expect(cached).NotTo(BeNil())
 		Expect(cached.CommandTag).To(Equal("SELECT 1"))
 		Expect(cached.Fields).To(HaveLen(1))
+	})
+
+	It("does not cache partial result when closed before exhausting Next", func() {
+		cacheCalled := false
+		mockRows := &MockRows{
+			NextFn:  func() bool { return true },
+			ErrFn:   func() error { return nil },
+			CloseFn: func() {},
+		}
+
+		recorder := &RowsRecorder{
+			rows: mockRows,
+			item: &QueryItem{},
+			cache: func(i *QueryItem) error {
+				cacheCalled = true
+				return nil
+			},
+		}
+		Expect(recorder.Next()).To(BeTrue())
+		recorder.Close()
+
+		Expect(cacheCalled).To(BeFalse())
+	})
+
+	It("does not fail caller Err() when cache write returns an error", func() {
+		mockRows := &MockRows{
+			NextFn:  func() bool { return false },
+			ErrFn:   func() error { return nil },
+			CloseFn: func() {},
+		}
+
+		recorder := &RowsRecorder{
+			rows: mockRows,
+			item: &QueryItem{},
+			cache: func(i *QueryItem) error {
+				return errors.New("cache backend unavailable")
+			},
+		}
+		Expect(recorder.Next()).To(BeFalse())
+		recorder.Close()
+		Expect(recorder.Err()).To(BeNil())
 	})
 
 	It("propagates Err from underlying rows", func() {
@@ -706,6 +807,27 @@ var _ = Describe("RowRecorder", func() {
 				cache:  func(i *QueryItem) error { return nil },
 			}
 			Expect(recorder.Scan()).To(Equal(pgx.ErrNoRows))
+		})
+
+		It("does not fail Scan when cache write returns an error", func() {
+			callCount := 0
+			mockRows := &MockRows{
+				ErrFn: func() error { return nil },
+				NextFn: func() bool {
+					callCount++
+					return callCount == 1
+				},
+				RawValuesFn: func() [][]byte { return [][]byte{[]byte("hello")} },
+				ScanFn:      func(dest ...any) error { return nil },
+				CloseFn:     func() {},
+			}
+			recorder := &RowRecorder{
+				rows:   mockRows,
+				result: &QueryItem{},
+				cache:  func(i *QueryItem) error { return errors.New("cache write failed") },
+			}
+			var dest string
+			Expect(recorder.Scan(&dest)).To(Succeed())
 		})
 	})
 })
@@ -805,10 +927,14 @@ var _ = Describe("BatchRecorder", func() {
 
 		rows1, err := recorder.Query()
 		Expect(err).To(BeNil())
+		for rows1.Next() {
+		}
 		rows1.(*RowsRecorder).Close()
 
 		rows2, err := recorder.Query()
 		Expect(err).To(BeNil())
+		for rows2.Next() {
+		}
 		rows2.(*RowsRecorder).Close()
 
 		Expect(cacheIndices).To(Equal([]int{0, 1}))
@@ -860,6 +986,100 @@ var _ = Describe("BatchRecorder", func() {
 		row := recorder.QueryRow()
 		Expect(row).To(BeAssignableToTypeOf(&RowRecorder{}))
 		Expect(recorder.index).To(Equal(1))
+	})
+
+	It("increments index even when underlying Query fails", func() {
+		mockBatch := &MockBatchResults{
+			QueryFn: func() (pgx.Rows, error) {
+				return nil, errors.New("query failed")
+			},
+		}
+		recorder := &BatchRecorder{
+			batch: mockBatch,
+			cache: func(int, *QueryItem) error { return nil },
+		}
+		_, err := recorder.Query()
+		Expect(err).To(HaveOccurred())
+		Expect(recorder.index).To(Equal(1))
+	})
+})
+
+type stubQueryable struct {
+	execCalls int
+}
+
+func (s *stubQueryable) Begin(context.Context) (pgx.Tx, error) { return nil, nil }
+func (s *stubQueryable) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	s.execCalls++
+	return pgconn.NewCommandTag("UPDATE 1"), nil
+}
+func (s *stubQueryable) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return &MockRows{}, nil
+}
+func (s *stubQueryable) QueryRow(context.Context, string, ...any) pgx.Row {
+	return &RowError{}
+}
+func (s *stubQueryable) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults {
+	return &MockBatchResults{}
+}
+func (s *stubQueryable) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 0, nil
+}
+
+var _ = Describe("Querier safety and P0 guarantees", func() {
+	It("returns error on nil receiver or nil underlying Querier", func() {
+		var nilQ *Querier
+		_, err := nilQ.Query(context.Background(), "SELECT 1")
+		Expect(err).To(HaveOccurred())
+		_, err = nilQ.Exec(context.Background(), "UPDATE t SET x = 1")
+		Expect(err).To(HaveOccurred())
+		Expect(nilQ.QueryRow(context.Background(), "SELECT 1").Scan()).To(HaveOccurred())
+		Expect(func() { nilQ.Close() }).NotTo(Panic())
+
+		emptyQ := &Querier{}
+		_, err = emptyQ.Begin(context.Background())
+		Expect(err).To(HaveOccurred())
+		_, err = emptyQ.CopyFrom(context.Background(), pgx.Identifier{"t"}, nil, nil)
+		Expect(err).To(HaveOccurred())
+		Expect(emptyQ.SendBatch(context.Background(), &pgx.Batch{}).Close()).To(HaveOccurred())
+	})
+
+	It("Exec never consults cache", func() {
+		getCalled := false
+		stub := &stubQueryable{}
+		q := &Querier{
+			Querier: stub,
+			Cacher: &MockCacher{
+				GetFn: func(context.Context, *QueryKey) (*QueryItem, error) {
+					getCalled = true
+					return &QueryItem{CommandTag: "CACHED 1"}, nil
+				},
+			},
+		}
+		tag, err := q.Exec(context.Background(), "UPDATE t SET x = 1")
+		Expect(err).To(Succeed())
+		Expect(tag.String()).To(Equal("UPDATE 1"))
+		Expect(getCalled).To(BeFalse())
+		Expect(stub.execCalls).To(Equal(1))
+	})
+
+	It("surfaces ParseQueryOptions errors from Query and QueryRow", func() {
+		q := &Querier{
+			Querier: &stubQueryable{},
+			Cacher:  &MockCacher{},
+		}
+		_, err := q.Query(context.Background(), "SELECT 1 -- @cache-max-lifetime bad")
+		Expect(err).To(HaveOccurred())
+
+		err = q.QueryRow(context.Background(), "SELECT 1 -- @cache-max-lifetime bad").Scan()
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("MemoryQueryCacher.Close does not panic", func() {
+		c := NewMemoryQueryCacher()
+		Expect(func() { c.Close() }).NotTo(Panic())
+		var nilC *MemoryQueryCacher
+		Expect(func() { nilC.Close() }).NotTo(Panic())
 	})
 })
 
@@ -920,6 +1140,8 @@ var _ = Describe("Integration", Ordered, func() {
 		It("returns cached Rows on second call", func() {
 			rows, err := q.Query(ctx, query)
 			Expect(err).To(Succeed())
+			for rows.Next() {
+			}
 			rows.Close()
 			cacher.cache.Wait()
 
@@ -932,6 +1154,8 @@ var _ = Describe("Integration", Ordered, func() {
 		It("Reset clears cache so next call hits DB again", func() {
 			rows, err := q.Query(ctx, query)
 			Expect(err).To(Succeed())
+			for rows.Next() {
+			}
 			rows.Close()
 			cacher.cache.Wait()
 
@@ -976,9 +1200,13 @@ var _ = Describe("Integration", Ordered, func() {
 			results := q.SendBatch(ctx, batch)
 			rows1, err := results.Query()
 			Expect(err).To(Succeed())
+			for rows1.Next() {
+			}
 			rows1.Close()
 			rows2, err := results.Query()
 			Expect(err).To(Succeed())
+			for rows2.Next() {
+			}
 			rows2.Close()
 			Expect(results.Close()).To(Succeed())
 			cacher.cache.Wait()
