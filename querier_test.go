@@ -1172,6 +1172,327 @@ var _ = Describe("Querier safety and P0 guarantees", func() {
 		Expect(c.Close()).To(Succeed())
 		var nilC *MemoryQueryCacher
 		Expect(nilC.Close()).To(Succeed())
+		Expect(nilC.Delete(context.Background(), &QueryKey{SQL: "SELECT 1"})).To(Succeed())
+		Expect(nilC.Reset(context.Background())).To(Succeed())
+		Expect(nilC.Set(context.Background(), &QueryKey{SQL: "SELECT 1"}, &QueryItem{}, time.Minute)).To(Succeed())
+		item, err := nilC.Get(context.Background(), &QueryKey{SQL: "SELECT 1"})
+		Expect(err).To(BeNil())
+		Expect(item).To(BeNil())
+	})
+})
+
+type mockTx struct {
+	commitCalled   bool
+	rollbackCalled bool
+	prepareCalled  bool
+}
+
+func (m *mockTx) Begin(context.Context) (pgx.Tx, error) { return m, nil }
+func (m *mockTx) Commit(context.Context) error {
+	m.commitCalled = true
+	return nil
+}
+func (m *mockTx) Rollback(context.Context) error {
+	m.rollbackCalled = true
+	return nil
+}
+func (m *mockTx) CopyFrom(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error) {
+	return 3, nil
+}
+func (m *mockTx) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults {
+	return &MockBatchResults{}
+}
+func (m *mockTx) LargeObjects() pgx.LargeObjects { return pgx.LargeObjects{} }
+func (m *mockTx) Prepare(context.Context, string, string) (*pgconn.StatementDescription, error) {
+	m.prepareCalled = true
+	return &pgconn.StatementDescription{Name: "stmt"}, nil
+}
+func (m *mockTx) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.NewCommandTag("INSERT 1"), nil
+}
+func (m *mockTx) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return &MockRows{}, nil
+}
+func (m *mockTx) QueryRow(context.Context, string, ...any) pgx.Row {
+	return &RowError{}
+}
+func (m *mockTx) Conn() *pgx.Conn { return nil }
+
+type mockPoolQueryable struct {
+	stubQueryable
+	tx         pgx.Tx
+	beginErr   error
+	queryRows  pgx.Rows
+	queryErr   error
+	batchRes   pgx.BatchResults
+	poolClosed bool
+}
+
+func (m *mockPoolQueryable) Close() { m.poolClosed = true }
+func (m *mockPoolQueryable) Begin(context.Context) (pgx.Tx, error) {
+	if m.beginErr != nil {
+		return nil, m.beginErr
+	}
+	return m.tx, nil
+}
+func (m *mockPoolQueryable) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	if m.queryErr != nil {
+		return nil, m.queryErr
+	}
+	if m.queryRows != nil {
+		return m.queryRows, nil
+	}
+	return &MockRows{}, nil
+}
+func (m *mockPoolQueryable) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults {
+	if m.batchRes != nil {
+		return m.batchRes
+	}
+	return &MockBatchResults{}
+}
+
+var _ = Describe("Querier, QuerierTx, SendBatch, and Options unit coverage", func() {
+	ctx := context.Background()
+
+	It("covers WithOptions, WithTypeMap, Ignore(nil), and IgnoreSQLContains empty", func() {
+		customMap := pgtype.NewMap()
+		opts := &QueryOptions{MaxLifetime: 10 * time.Second, MinRows: 1, MaxRows: 5}
+		item := &QueryItem{
+			CommandTag: "SELECT 1",
+			Fields:     []pgconn.FieldDescription{{Name: "v", DataTypeOID: 25, Format: 0}},
+			Rows:       [][][]byte{{[]byte("ok")}},
+		}
+		q := New(
+			&mockPoolQueryable{},
+			WithOptions(opts),
+			WithTypeMap(customMap),
+			WithCacher(&MockCacher{
+				GetFn: func(context.Context, *QueryKey) (*QueryItem, error) { return item, nil },
+			}),
+			Ignore(nil),
+			IgnoreSQLContains("", ""),
+		)
+		// Mutating caller's opts must not affect Querier.
+		opts.MaxLifetime = 0
+
+		rows, err := q.Query(ctx, "SELECT 'ok'")
+		Expect(err).To(Succeed())
+		Expect(rows.TypeMap()).To(BeIdenticalTo(customMap))
+		Expect(rows.Conn()).To(BeNil())
+		Expect(rows.RawValues()).To(BeNil())
+		rows.Close()
+
+		// WithOptions(nil) clears default options.
+		qNil := New(&mockPoolQueryable{}, WithOptions(nil))
+		Expect(qNil.cfg().options).To(BeNil())
+	})
+
+	It("covers Querier.Begin, Close, CopyFrom, and QuerierTx delegation", func() {
+		tx := &mockTx{}
+		pool := &mockPoolQueryable{tx: tx}
+		q := New(pool, WithCacher(&MockCacher{}), WithMaxLifetime(time.Minute))
+
+		n, err := q.CopyFrom(ctx, pgx.Identifier{"t"}, []string{"a"}, nil)
+		Expect(err).To(Succeed())
+		Expect(n).To(Equal(int64(0)))
+
+		qtx, err := q.Begin(ctx)
+		Expect(err).To(Succeed())
+
+		nested, err := qtx.Begin(ctx)
+		Expect(err).To(Succeed())
+		Expect(nested).NotTo(BeNil())
+
+		tag, err := qtx.Exec(ctx, "INSERT INTO t VALUES (1)")
+		Expect(err).To(Succeed())
+		Expect(tag.String()).To(Equal("INSERT 1"))
+
+		copied, err := qtx.CopyFrom(ctx, pgx.Identifier{"t"}, []string{"a"}, nil)
+		Expect(err).To(Succeed())
+		Expect(copied).To(Equal(int64(3)))
+
+		Expect(qtx.Conn()).To(BeNil())
+		_ = qtx.LargeObjects()
+
+		desc, err := qtx.Prepare(ctx, "s", "SELECT 1")
+		Expect(err).To(Succeed())
+		Expect(desc.Name).To(Equal("stmt"))
+		Expect(tx.prepareCalled).To(BeTrue())
+
+		rows, err := qtx.Query(ctx, "SELECT 1")
+		Expect(err).To(Succeed())
+		rows.Close()
+
+		_ = qtx.QueryRow(ctx, "SELECT 1")
+		_ = qtx.SendBatch(ctx, &pgx.Batch{})
+
+		Expect(qtx.Commit(ctx)).To(Succeed())
+		Expect(tx.commitCalled).To(BeTrue())
+		Expect(qtx.Rollback(ctx)).To(Succeed())
+		Expect(tx.rollbackCalled).To(BeTrue())
+
+		q.Close()
+		Expect(pool.poolClosed).To(BeTrue())
+
+		pool.beginErr = errors.New("begin boom")
+		_, err = q.Begin(ctx)
+		Expect(err).To(MatchError("begin boom"))
+	})
+
+	It("covers Querier.QueryRow hit, miss, error, and bypass paths", func() {
+		hitItem := &QueryItem{
+			Fields: []pgconn.FieldDescription{{Name: "v", DataTypeOID: 25, Format: 0}},
+			Rows:   [][][]byte{{[]byte("cached-row")}},
+		}
+
+		// Cache hit
+		qHit := New(&mockPoolQueryable{}, WithMaxLifetime(time.Minute), WithCacher(&MockCacher{
+			GetFn: func(context.Context, *QueryKey) (*QueryItem, error) { return hitItem, nil },
+		}))
+		var val string
+		Expect(qHit.QueryRow(ctx, "SELECT 'cached-row'").Scan(&val)).To(Succeed())
+		Expect(val).To(Equal("cached-row"))
+
+		// Cache Get error
+		qGetErr := New(&mockPoolQueryable{}, WithMaxLifetime(time.Minute), WithCacher(&MockCacher{
+			GetFn: func(context.Context, *QueryKey) (*QueryItem, error) { return nil, errors.New("get fail") },
+		}))
+		Expect(qGetErr.QueryRow(ctx, "SELECT 1").Scan(&val)).To(MatchError("get fail"))
+
+		// Bypass when uncacheable (no options)
+		qBypass := New(&mockPoolQueryable{}, WithCacher(&MockCacher{}))
+		Expect(qBypass.QueryRow(ctx, "SELECT 1").Scan(&val)).To(Succeed())
+
+		// Cache miss -> records and caches on Scan
+		var cached *QueryItem
+		called := 0
+		qMiss := New(
+			&mockPoolQueryable{
+				queryRows: &MockRows{
+					NextFn:      func() bool { called++; return called == 1 },
+					RawValuesFn: func() [][]byte { return [][]byte{[]byte("fresh")} },
+					ScanFn:      func(dest ...any) error { return nil },
+				},
+			},
+			WithMaxLifetime(time.Minute),
+			WithCacher(&MockCacher{
+				SetFn: func(_ context.Context, _ *QueryKey, item *QueryItem, _ time.Duration) error {
+					cached = item
+					return nil
+				},
+			}),
+		)
+		Expect(qMiss.QueryRow(ctx, "SELECT 'fresh'").Scan(&val)).To(Succeed())
+		Expect(cached).NotTo(BeNil())
+
+		// Underlying Query error on miss
+		qQueryErr := New(
+			&mockPoolQueryable{queryErr: errors.New("db fail")},
+			WithMaxLifetime(time.Minute),
+			WithCacher(&MockCacher{}),
+		)
+		Expect(qQueryErr.QueryRow(ctx, "SELECT 1").Scan(&val)).To(MatchError("db fail"))
+	})
+
+	It("covers Querier.SendBatch hit, miss, filter bypass, and BatchError", func() {
+		item := &QueryItem{
+			CommandTag: "SELECT 1",
+			Fields:     []pgconn.FieldDescription{{Name: "v", DataTypeOID: 25, Format: 0}},
+			Rows:       [][][]byte{{[]byte("a")}},
+		}
+
+		// Empty batch delegates directly
+		q := New(&mockPoolQueryable{}, WithMaxLifetime(time.Minute), WithCacher(&MockCacher{
+			GetFn: func(context.Context, *QueryKey) (*QueryItem, error) { return item, nil },
+		}))
+		Expect(q.SendBatch(ctx, &pgx.Batch{}).Close()).To(Succeed())
+
+		// Full cache hit -> BatchQuerier
+		batch := &pgx.Batch{}
+		batch.Queue("SELECT 'a'")
+		br := q.SendBatch(ctx, batch)
+		Expect(br).To(BeAssignableToTypeOf(&BatchQuerier{}))
+		Expect(br.Close()).To(Succeed())
+
+		// Cache miss -> BatchRecorder records and caches
+		var setCount int
+		qMiss := New(
+			&mockPoolQueryable{
+				batchRes: &MockBatchResults{
+					QueryFn: func() (pgx.Rows, error) {
+						return &MockRows{NextFn: func() bool { return false }}, nil
+					},
+				},
+			},
+			WithMaxLifetime(time.Minute),
+			WithCacher(&MockCacher{
+				SetFn: func(context.Context, *QueryKey, *QueryItem, time.Duration) error {
+					setCount++
+					return nil
+				},
+			}),
+		)
+		brMiss := qMiss.SendBatch(ctx, batch)
+		rows, err := brMiss.Query()
+		Expect(err).To(Succeed())
+		for rows.Next() {
+		}
+		rows.Close()
+		Expect(brMiss.Close()).To(Succeed())
+		Expect(setCount).To(Equal(1))
+
+		// Get error -> refreshes
+		qErr := New(&mockPoolQueryable{}, WithMaxLifetime(time.Minute), WithCacher(&MockCacher{
+			GetFn: func(context.Context, *QueryKey) (*QueryItem, error) { return nil, errors.New("boom") },
+		}))
+		Expect(qErr.SendBatch(ctx, batch)).To(BeAssignableToTypeOf(&BatchRecorder{}))
+
+		// Filtered query in batch -> refreshes
+		qFiltered := New(&mockPoolQueryable{}, WithMaxLifetime(time.Minute), WithCacher(&MockCacher{}), IgnoreSQLContains("SELECT"))
+		Expect(qFiltered.SendBatch(ctx, batch)).To(BeAssignableToTypeOf(&BatchRecorder{}))
+
+		// BatchError methods
+		be := &BatchError{err: errors.New("batch err")}
+		_, err = be.Exec()
+		Expect(err).To(MatchError("batch err"))
+		_, err = be.Query()
+		Expect(err).To(MatchError("batch err"))
+		Expect(be.QueryRow().Scan()).To(MatchError("batch err"))
+		Expect(be.Close()).To(MatchError("batch err"))
+		Expect(be.Tx()).To(BeNil())
+	})
+
+	It("covers RowsRecorder delegation and extractSQLComments edge cases", func() {
+		rec := &RowsRecorder{
+			rows: &MockRows{
+				CommandTagFn:        func() pgconn.CommandTag { return pgconn.NewCommandTag("SELECT 1") },
+				FieldDescriptionsFn: func() []pgconn.FieldDescription { return []pgconn.FieldDescription{{Name: "a"}} },
+				RawValuesFn:         func() [][]byte { return [][]byte{[]byte("x")} },
+				ScanFn:              func(...any) error { return nil },
+				ValuesFn:            func() ([]any, error) { return []any{"x"}, nil },
+			},
+			item: &QueryItem{},
+		}
+		Expect(rec.Conn()).To(BeNil())
+		Expect(rec.CommandTag().String()).To(Equal("SELECT 1"))
+		Expect(rec.FieldDescriptions()).To(HaveLen(1))
+		Expect(rec.RawValues()).To(HaveLen(1))
+		Expect(rec.Scan()).To(Succeed())
+		vals, err := rec.Values()
+		Expect(err).To(Succeed())
+		Expect(vals).To(Equal([]any{"x"}))
+
+		re := &RowsError{err: errors.New("e")}
+		Expect(re.Conn()).To(BeNil())
+
+		// Nested block comments, escaped quotes, tagged dollar quotes
+		sql := `SELECT 'it''s -- @cache-max-lifetime 1s', "col""-- @cache-min-rows 9", $tag$/* @cache-max-rows 9 */$tag$ /* outer /* @cache-max-lifetime 15s */ */`
+		parsed, err := ParseQueryOptions(sql)
+		Expect(err).To(Succeed())
+		Expect(parsed).NotTo(BeNil())
+		Expect(parsed.MaxLifetime).To(Equal(15 * time.Second))
+		Expect(parsed.MinRows).To(Equal(0))
+		Expect(parsed.MaxRows).To(Equal(0))
 	})
 })
 
