@@ -23,6 +23,14 @@ Query result caching layer for [pgx v5](https://github.com/jackc/pgx).
 go get github.com/pgx-contrib/pgxcache
 ```
 
+Optional backend submodules (install only the backend you need):
+
+```bash
+go get github.com/pgx-contrib/pgxcache/redis   # Redis (go-redis/v9)
+go get github.com/pgx-contrib/pgxcache/aws     # AWS DynamoDB & S3
+go get github.com/pgx-contrib/pgxcache/gcp     # Google Firestore, Datastore & Cloud Storage
+```
+
 ## Usage
 
 ### Basic pool setup
@@ -67,6 +75,38 @@ rows, err := querier.Query(ctx, `
     -- @cache-max-lifetime 5m
     -- @cache-min-rows 1
     SELECT id, name FROM users WHERE active = $1`, true)
+```
+
+### Backend submodules
+
+#### Redis (`github.com/pgx-contrib/pgxcache/redis`)
+
+```go
+client := goredis.NewUniversalClient(&goredis.UniversalOptions{
+    Addrs: []string{"localhost:6379"},
+})
+defer client.Close()
+
+cacher := redis.New(client,
+    redis.WithPrefix("pgxcache:"),
+    redis.WithScanCount(200),
+)
+querier := pgxcache.New(pool, pgxcache.WithCacher(cacher), pgxcache.WithMaxLifetime(30*time.Second))
+```
+
+#### AWS (`github.com/pgx-contrib/pgxcache/aws`)
+
+```go
+dynamoCacher, err := aws.NewDynamoQueryCacher(ctx, "queries", aws.WithAWSOptions(awsconfig.WithRegion("us-east-1")))
+s3Cacher, err := aws.NewS3QueryCacher(ctx, "queries", aws.WithAWSOptions(awsconfig.WithRegion("us-east-1")))
+```
+
+#### GCP (`github.com/pgx-contrib/pgxcache/gcp`)
+
+```go
+fsCacher := gcp.NewFirestoreQueryCacher(firestoreClient, "queries")
+dsCacher := gcp.NewDatastoreQueryCacher(datastoreClient, "queries")
+gcsCacher := gcp.NewStorageQueryCacher(storageClient, "queries")
 ```
 
 ### Custom cacher

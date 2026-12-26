@@ -8,6 +8,33 @@
       "include-v-in-tag": true,
       "include-v-in-release-name": true,
       "include-component-in-tag": false
+    },
+    "redis": {
+      "release-type": "go",
+      "component": "redis",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "include-v-in-tag": true,
+      "include-v-in-release-name": true,
+      "include-component-in-tag": true
+    },
+    "aws": {
+      "release-type": "go",
+      "component": "aws",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "include-v-in-tag": true,
+      "include-v-in-release-name": true,
+      "include-component-in-tag": true
+    },
+    "gcp": {
+      "release-type": "go",
+      "component": "gcp",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "include-v-in-tag": true,
+      "include-v-in-release-name": true,
+      "include-component-in-tag": true
     }
   }
 }
