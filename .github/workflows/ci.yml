@@ -34,7 +34,7 @@ jobs:
       - name: Run Vet
         run: |
           nix develop --command bash -euo pipefail -c '
-            for dir in . redis aws gcp; do
+            for dir in . pgxredis pgxdynamo pgxs3 pgxfirestore pgxdatastore pgxgcs; do
               (cd "$dir" && go vet ./...)
             done
           '
@@ -43,7 +43,7 @@ jobs:
         run: |
           nix develop --command bash -euo pipefail -c '
             go tool ginkgo run --race -coverprofile=coverage.out -covermode=atomic .
-            for mod in redis aws gcp; do
+            for mod in pgxredis pgxdynamo pgxs3 pgxfirestore pgxdatastore pgxgcs; do
               (cd "$mod" && go tool ginkgo run -r --race --output-dir=.. -coverprofile="coverage-${mod}.out" -covermode=atomic ./...)
             done
           '

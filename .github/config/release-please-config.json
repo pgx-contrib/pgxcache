@@ -9,27 +9,54 @@
       "include-v-in-release-name": true,
       "include-component-in-tag": false
     },
-    "redis": {
+    "pgxredis": {
       "release-type": "go",
-      "component": "redis",
+      "component": "pgxredis",
       "initial-version": "0.1.0",
       "bump-minor-pre-major": true,
       "include-v-in-tag": true,
       "include-v-in-release-name": true,
       "include-component-in-tag": true
     },
-    "aws": {
+    "pgxdynamo": {
       "release-type": "go",
-      "component": "aws",
+      "component": "pgxdynamo",
       "initial-version": "0.1.0",
       "bump-minor-pre-major": true,
       "include-v-in-tag": true,
       "include-v-in-release-name": true,
       "include-component-in-tag": true
     },
-    "gcp": {
+    "pgxs3": {
       "release-type": "go",
-      "component": "gcp",
+      "component": "pgxs3",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "include-v-in-tag": true,
+      "include-v-in-release-name": true,
+      "include-component-in-tag": true
+    },
+    "pgxfirestore": {
+      "release-type": "go",
+      "component": "pgxfirestore",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "include-v-in-tag": true,
+      "include-v-in-release-name": true,
+      "include-component-in-tag": true
+    },
+    "pgxdatastore": {
+      "release-type": "go",
+      "component": "pgxdatastore",
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "include-v-in-tag": true,
+      "include-v-in-release-name": true,
+      "include-component-in-tag": true
+    },
+    "pgxgcs": {
+      "release-type": "go",
+      "component": "pgxgcs",
       "initial-version": "0.1.0",
       "bump-minor-pre-major": true,
       "include-v-in-tag": true,
