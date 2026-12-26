@@ -32,12 +32,21 @@ jobs:
           skipPush: true
 
       - name: Run Vet
-        run: nix develop --command go vet ./...
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            for dir in . redis aws gcp; do
+              (cd "$dir" && go vet ./...)
+            done
+          '
 
       - name: Run Tests
         run: |
-          nix develop --command go tool ginkgo run -r --race \
-            -coverprofile=coverage.out -covermode=atomic ./...
+          nix develop --command bash -euo pipefail -c '
+            go tool ginkgo run --race -coverprofile=coverage.out -covermode=atomic .
+            for mod in redis aws gcp; do
+              (cd "$mod" && go tool ginkgo run -r --race --output-dir=.. -coverprofile="coverage-${mod}.out" -covermode=atomic ./...)
+            done
+          '
 
       - name: Run Octocov
         uses: k1LoW/octocov-action@v1
