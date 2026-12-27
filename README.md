@@ -4,16 +4,16 @@
 [![Release](https://img.shields.io/github/v/release/pgx-contrib/pgxcache)](https://github.com/pgx-contrib/pgxcache/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/pgx-contrib/pgxcache.svg)](https://pkg.go.dev/github.com/pgx-contrib/pgxcache)
 [![License](https://img.shields.io/github/license/pgx-contrib/pgxcache)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/pgx-contrib/pgxcache)](go.mod)
 [![pgx](https://img.shields.io/badge/pgx-v5-blue)](https://github.com/jackc/pgx)
 
 Query result caching layer for [pgx v5](https://github.com/jackc/pgx).
 
 ## Features
 
-- Transparent caching of `Query`, `QueryRow`, `Exec`, and `SendBatch` results
+- Transparent caching of `Query`, `QueryRow`, and `SendBatch` results (`Exec`, `CopyFrom`, and `Prepare` pass through uncached)
 - Inline SQL annotation directives control caching per query
-- Built-in `MemoryQueryCacher` backed by [ristretto](https://github.com/dgraph-io/ristretto)
+- Built-in `MemoryQueryCacher` backed by [ristretto/v2](https://pkg.go.dev/github.com/dgraph-io/ristretto/v2)
 - Pluggable `QueryCacher` interface — bring your own backend (Redis, Memcached, etc.)
 - Works with any `pgx`-compatible connection: `*pgx.Conn`, `*pgxpool.Pool`, or `pgx.Tx`
 
@@ -64,7 +64,7 @@ rows, err := querier.Query(ctx, "SELECT id, name FROM users WHERE active = $1", 
 
 ### Per-query annotations
 
-Embed cache directives in SQL comments. Annotations override the default `Options` for that query:
+Embed cache directives in SQL comments (`-- ...` or `/* ... */`). Inline annotations **replace** the entire default `QueryOptions` for that query (unset fields default to zero, so include `@cache-max-lifetime` whenever any directive is used):
 
 ```sql
 -- @cache-max-lifetime 5m
@@ -104,13 +104,17 @@ dynamoCacher, err := pgxdynamo.New(ctx, "queries", pgxdynamo.WithAWSOptions(conf
 s3Cacher, err := pgxs3.New(ctx, "queries", pgxs3.WithAWSOptions(config.WithRegion("us-east-1")))
 ```
 
-#### GCP Firestore (`pgxfirestore`), Datastore (`pgxdatastore`) & Cloud Storage (`pgxgcs`)
+`pgxdynamo` requires TTL enabled on the `query_expire_at` attribute for automatic expiration. `pgxs3` stores expiration time in `expires-at` object metadata enforced client-side by `Get`; configure a bucket lifecycle rule for automatic deletion.
+
+#### GCP Firestore (`github.com/pgx-contrib/pgxcache/pgxfirestore`), Datastore (`github.com/pgx-contrib/pgxcache/pgxdatastore`) & Cloud Storage (`github.com/pgx-contrib/pgxcache/pgxgcs`)
 
 ```go
 fsCacher := pgxfirestore.New(firestoreClient, "queries")
 dsCacher := pgxdatastore.New(datastoreClient, "queries")
 gcsCacher := pgxgcs.New(storageClient, "queries")
 ```
+
+`pgxredis`, `pgxfirestore`, `pgxdatastore`, and `pgxgcs` accept `WithCloseClient(true)` if you want `Close()` to close the underlying caller-provided client (defaults to `false`).
 
 ### Custom cacher
 
@@ -126,11 +130,21 @@ type QueryCacher interface {
 }
 ```
 
+## Options
+
+Additional `Querier` options: `WithOptions`, `WithTypeMap`, `WithErrorHandler`, `WithFilter`, `Accept`, `Ignore`, and `IgnoreSQLContains`.
+
+`MemoryQueryCacher` options: `WithMemoryMaxCost`, `WithMemoryNumCounters`, and `WithMemoryBufferItems`.
+
+Core types and helpers: `QuerierTx`, `QueryOptions`, `QueryKey`, `QueryItem`, and `ParseQueryOptions`.
+
 ## Annotation directives
+
+Directives are parsed only inside SQL comments (`-- ...` or `/* ... */`), skipping string literals, quoted identifiers, and dollar-quoted strings.
 
 | Directive | Value | Description |
 |---|---|---|
-| `@cache-max-lifetime` | `<n>s`, `<n>m`, `<n>h`, `<n>d` | How long to cache the result |
+| `@cache-max-lifetime` | Non-negative `time.ParseDuration` string (e.g. `500ms`, `30s`, `1m30s`, `1h`), `<n>d`, or `0` | How long to cache the result (`0` disables caching) |
 | `@cache-min-rows` | `<n>` | Skip caching if the result has fewer than `n` rows |
 | `@cache-max-rows` | `<n>` | Skip caching if the result has more than `n` rows |
 
@@ -149,18 +163,21 @@ PGX_DATABASE_URL=postgres://vscode@postgres:5432/pgxcache?sslmode=disable
 
 ```bash
 nix develop          # enter shell with Go
-go tool ginkgo run -r
+go tool ginkgo run -r --race
 ```
 
 ### Run tests
 
 ```bash
-# Unit tests only (no database required)
-go tool ginkgo run -r
+# Root module unit tests only (no database required)
+go tool ginkgo run -r --race
 
 # With integration tests
 export PGX_DATABASE_URL="postgres://localhost/pgxcache?sslmode=disable"
-go tool ginkgo run -r
+go tool ginkgo run -r --race
+
+# Backend submodules have their own go.mod; run tests inside each directory
+(cd pgxredis && go tool ginkgo run -r --race)
 ```
 
 ## License
