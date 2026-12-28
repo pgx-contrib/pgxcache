@@ -1,9 +1,9 @@
 {
-  ".": "0.0.0",
-  "pgxredis": "0.0.0",
-  "pgxdynamo": "0.0.0",
-  "pgxs3": "0.0.0",
-  "pgxfirestore": "0.0.0",
-  "pgxdatastore": "0.0.0",
-  "pgxgcs": "0.0.0"
+  ".": "0.1.0",
+  "pgxredis": "0.1.0",
+  "pgxdynamo": "0.1.0",
+  "pgxs3": "0.1.0",
+  "pgxfirestore": "0.1.0",
+  "pgxdatastore": "0.1.0",
+  "pgxgcs": "0.1.0"
 }
